@@ -1,0 +1,24 @@
+server {
+    listen 80 default_server;
+    server_name __SITE_DOMAIN__;
+
+    include /etc/nginx/includes/client-ip.conf;
+    include /etc/nginx/includes/access-control.conf;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        allow all;
+    }
+
+    location = /healthz {
+        allow 127.0.0.1;
+        deny all;
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}

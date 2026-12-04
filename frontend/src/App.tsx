@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
-import { Link, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
+import { Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { downloadCSV, fmtDate, fmtDuration, fmtTime, request, Session, User } from './api'
 import { LanguageSelector, useLanguage } from './i18n'
 
@@ -82,7 +82,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
     <div className="nav-label">{t('workspace')}</div><Link className="nav-link" to="/">{user.role === 'admin' ? t('overview') : t('myAttendance')}</Link>{user.role === 'admin' && <><Link className="nav-link" to="/students">{t('students')}</Link><Link className="nav-link" to="/attendance">{t('attendance')}</Link><Link className="nav-link" to="/audit">{t('auditTrail')}</Link></>}
     <div className="sidebar-language"><LanguageSelector /></div>
     <div className="sidebar-bottom"><div className="avatar">{user.full_name.slice(0, 1).toUpperCase()}</div><div className="profile"><strong>{user.full_name}</strong><span>{user.role === 'admin' ? t('administrator') : user.group_name || t('student')}</span></div><button className="icon-button" title={t('signOut')} aria-label={t('signOut')} onClick={() => void logout()}>↗</button></div></aside>
-    <main className="main-content"><Routes><Route path="/" element={user.role === 'admin' ? <AdminOverview /> : <StudentHome user={user} />} /><Route path="/students" element={user.role === 'admin' ? <Students /> : <Navigate to="/" />} /><Route path="/attendance" element={user.role === 'admin' ? <Attendance /> : <Navigate to="/" />} /><Route path="/audit" element={user.role === 'admin' ? <Audit /> : <Navigate to="/" />} /><Route path="*" element={<Navigate to="/" replace />} /></Routes></main>
+    <main className="main-content"><Routes><Route path="/" element={user.role === 'admin' ? <AdminOverview /> : <StudentHome user={user} />} /><Route path="/students" element={user.role === 'admin' ? <Students /> : <Navigate to="/" />} /><Route path="/students/:id" element={user.role === 'admin' ? <StudentProfile /> : <Navigate to="/" />} /><Route path="/attendance" element={user.role === 'admin' ? <Attendance /> : <Navigate to="/" />} /><Route path="/audit" element={user.role === 'admin' ? <Audit /> : <Navigate to="/" />} /><Route path="*" element={<Navigate to="/" replace />} /></Routes></main>
   </div>
 }
 
@@ -144,7 +144,73 @@ function Students() {
   async function reset(id:string){const password=window.prompt(t('tempPasswordPrompt'));if(!password)return;try{await request(`/admin/students/${id}/reset-password`,{method:'POST',body:JSON.stringify({password})});setMessage(t('passwordReset'))}catch(e){setError(e instanceof Error?e.message:t('couldNotResetPassword'))}}
   async function edit(s:typeof items[number]){const full_name=window.prompt(t('fullNamePrompt'),s.full_name);if(full_name===null)return;const username=window.prompt(t('usernamePrompt'),s.username);if(username===null)return;const group_name=window.prompt(t('groupPrompt'),s.group_name);if(group_name===null)return;try{await request(`/admin/students/${s.id}`,{method:'PUT',body:JSON.stringify({full_name,username,group_name})});setMessage(t('studentUpdated'));await load()}catch(e){setError(e instanceof Error?e.message:t('couldNotUpdateStudent'))}}
   async function exportCSV(){const params=new URLSearchParams({search,group});try{await downloadCSV(`/admin/students/export?${params}`,'students.csv')}catch(e){setError(e instanceof Error?e.message:t('unableExportStudents'))}}
-  return <><PageTitle eyebrow={t('administration')} title={t('students')} action={<button className="button secondary" onClick={()=>void exportCSV()}>{t('exportCSV')}</button>} /><Alert message={error}/>{message&&<div className="success">{message}</div>}<section className="panel"><div className="panel-heading"><div><p className="eyebrow">{t('newAccount')}</p><h2>{t('createStudent')}</h2></div></div><form onSubmit={create} className="form-grid"><label>{t('fullName')}<input name="full_name" required /></label><label>{t('username')}<input name="username" required /></label><label>{t('group')}<input name="group_name" /></label><label>{t('temporaryPassword')}<input name="password" type="password" minLength={12} required /></label><button className="button primary">{t('createStudentButton')}</button></form></section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">{t('directory')}</p><h2>{t('studentAccounts')}</h2></div><div className="filters"><input className="search" placeholder={t('searchNameUsername')} value={search} onChange={e=>{setSearch(e.target.value);setOffset(0)}} /><input className="search" placeholder={t('filterByGroup')} value={group} onChange={e=>{setGroup(e.target.value);setOffset(0)}} /></div></div><div className="table-scroll"><table><thead><tr><th>{t('studentColumn')}</th><th>{t('username')}</th><th>{t('group')}</th><th>{t('status')}</th><th>{t('actions')}</th></tr></thead><tbody>{items.map(s=><tr key={s.id}><td><strong>{s.full_name}</strong></td><td>{s.username}</td><td>{s.group_name||'—'}</td><td><span className={`badge ${s.is_active?'good':'muted-badge'}`}>{s.is_active?t('active'):t('inactive')}</span></td><td className="actions"><button className="text-button" onClick={()=>void edit(s)}>{t('edit')}</button><button className="text-button" onClick={()=>void reset(s.id)}>{t('resetPassword')}</button>{s.is_active&&<button className="text-button danger-text" onClick={()=>void deactivate(s.id)}>{t('deactivate')}</button>}</td></tr>)}{!items.length&&<tr><td className="empty" colSpan={5}>{t('noStudents')}</td></tr>}</tbody></table></div><Pager offset={offset} limit={25} total={total} onPage={setOffset}/></section></>
+  return <><PageTitle eyebrow={t('administration')} title={t('students')} action={<button className="button secondary" onClick={()=>void exportCSV()}>{t('exportCSV')}</button>} /><Alert message={error}/>{message&&<div className="success">{message}</div>}<section className="panel"><div className="panel-heading"><div><p className="eyebrow">{t('newAccount')}</p><h2>{t('createStudent')}</h2></div></div><form onSubmit={create} className="form-grid"><label>{t('fullName')}<input name="full_name" required /></label><label>{t('username')}<input name="username" required /></label><label>{t('group')}<input name="group_name" /></label><label>{t('temporaryPassword')}<input name="password" type="password" minLength={12} required /></label><button className="button primary">{t('createStudentButton')}</button></form></section><section className="panel"><div className="panel-heading"><div><p className="eyebrow">{t('directory')}</p><h2>{t('studentAccounts')}</h2></div><div className="filters"><input className="search" placeholder={t('searchNameUsername')} value={search} onChange={e=>{setSearch(e.target.value);setOffset(0)}} /><input className="search" placeholder={t('filterByGroup')} value={group} onChange={e=>{setGroup(e.target.value);setOffset(0)}} /></div></div><div className="table-scroll"><table><thead><tr><th>{t('studentColumn')}</th><th>{t('username')}</th><th>{t('group')}</th><th>{t('status')}</th><th>{t('actions')}</th></tr></thead><tbody>{items.map(s=><tr key={s.id}><td><Link className="student-name-link" to={`/students/${s.id}`}>{s.full_name}</Link></td><td>{s.username}</td><td>{s.group_name||'—'}</td><td><span className={`badge ${s.is_active?'good':'muted-badge'}`}>{s.is_active?t('active'):t('inactive')}</span></td><td className="actions"><button className="text-button" onClick={()=>void edit(s)}>{t('edit')}</button><button className="text-button" onClick={()=>void reset(s.id)}>{t('resetPassword')}</button>{s.is_active&&<button className="text-button danger-text" onClick={()=>void deactivate(s.id)}>{t('deactivate')}</button>}</td></tr>)}{!items.length&&<tr><td className="empty" colSpan={5}>{t('noStudents')}</td></tr>}</tbody></table></div><Pager offset={offset} limit={25} total={total} onPage={setOffset}/></section></>
+}
+
+type DailyAttendance = { date: string; duration_seconds: number; session_count: number }
+
+function StudentProfile() {
+  const { t, locale, language } = useLanguage()
+  const { id = '' } = useParams()
+  const [student, setStudent] = useState<{ id: string; username: string; full_name: string; group_name: string; is_active: boolean } | null>(null)
+  const [days, setDays] = useState<DailyAttendance[]>([])
+  const [dailyTotal, setDailyTotal] = useState(0)
+  const [dayOffset, setDayOffset] = useState(0)
+  const [selectedDate, setSelectedDate] = useState('')
+  const [selectedDay, setSelectedDay] = useState<DailyAttendance | null>(null)
+  const [sessions, setSessions] = useState<Session[]>([])
+  const [sessionOffset, setSessionOffset] = useState(0)
+  const [sessionTotal, setSessionTotal] = useState(0)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    void request<typeof student>(`/admin/students/${id}`).then(setStudent).catch(e => setError(e.message))
+  }, [id])
+  useEffect(() => {
+    void request<{ items: DailyAttendance[]; total: number }>(`/admin/students/${id}/attendance/daily?limit=25&offset=${dayOffset}`).then(r => { setDays(r.items); setDailyTotal(r.total) }).catch(e => setError(e.message))
+  }, [id, dayOffset])
+  useEffect(() => {
+    if (!selectedDate) {
+      setSelectedDay(null)
+      setSessions([])
+      setSessionTotal(0)
+      return
+    }
+    setSelectedDay(null)
+    setSessions([])
+    setSessionTotal(0)
+    void Promise.all([
+      request<{ items: DailyAttendance[] }>(`/admin/students/${id}/attendance/daily?date=${encodeURIComponent(selectedDate)}`),
+      request<{ items: Session[]; total: number }>(`/admin/attendance?student_id=${encodeURIComponent(id)}&date=${encodeURIComponent(selectedDate)}&limit=25&offset=${sessionOffset}`),
+    ]).then(([daily, attendance]) => {
+      setSelectedDay(daily.items[0] ?? { date: selectedDate, duration_seconds: 0, session_count: 0 })
+      setSessions(attendance.items)
+      setSessionTotal(attendance.total)
+    }).catch(e => setError(e.message))
+  }, [id, selectedDate, sessionOffset])
+
+  if (!student) return <><PageTitle eyebrow={t('administration')} title={t('studentProfile')} /><Alert message={error || t('loading')} /></>
+  return <>
+    <PageTitle eyebrow={t('administration')} title={student.full_name} action={<Link className="button secondary" to="/students">{t('backToStudents')}</Link>} />
+    <Alert message={error} />
+    <section className="panel student-profile-card">
+      <div className="avatar">{student.full_name.slice(0, 1).toUpperCase()}</div>
+      <div><p className="eyebrow">{t('studentProfile')}</p><h2>{student.full_name}</h2><p className="muted">{student.username} · {student.group_name || t('noGroup')}</p></div>
+      <span className={`badge ${student.is_active ? 'good' : 'muted-badge'}`}>{student.is_active ? t('active') : t('inactive')}</span>
+    </section>
+    <section className="panel">
+      <div className="panel-heading"><div><p className="eyebrow">{t('dailyAttendance')}</p><h2>{t('attendanceHistory')}</h2></div>
+        <label className="date-filter">{t('selectDate')}<input type="date" value={selectedDate} onChange={e => { setSelectedDate(e.target.value); setSessionOffset(0) }} /></label>
+      </div>
+      {selectedDate && selectedDay && <div className="selected-day-summary"><Stat label={t('totalAttended')} value={fmtDuration(selectedDay.duration_seconds, language)} hint={fmtDate(`${selectedDate}T12:00:00+05:00`, locale)} /></div>}
+      <div className="table-scroll"><table><thead><tr><th>{t('date')}</th><th>{t('totalAttended')}</th><th>{t('sessions')}</th></tr></thead><tbody>
+        {days.map(day => <tr key={day.date}><td><button className="text-button" onClick={() => { setSelectedDate(day.date); setSessionOffset(0) }}>{fmtDate(`${day.date}T12:00:00+05:00`, locale)}</button></td><td>{fmtDuration(day.duration_seconds, language)}</td><td>{day.session_count}</td></tr>)}
+        {!days.length && <tr><td className="empty" colSpan={3}>{t('noAttendanceRecords')}</td></tr>}
+      </tbody></table></div>
+      <Pager offset={dayOffset} limit={25} total={dailyTotal} onPage={setDayOffset} />
+    </section>
+    {selectedDate && <section className="panel"><div className="panel-heading"><div><p className="eyebrow">{t('attendanceOnDate')}</p><h2>{fmtDate(`${selectedDate}T12:00:00+05:00`, locale)}</h2></div></div><SessionTable sessions={sessions} /><Pager offset={sessionOffset} limit={25} total={sessionTotal} onPage={setSessionOffset} /></section>}
+  </>
 }
 
 function Attendance() {

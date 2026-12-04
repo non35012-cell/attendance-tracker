@@ -269,6 +269,7 @@ func (a *app) routes() http.Handler {
 				admin.Get("/admin/students/export", a.exportStudents)
 				admin.With(a.csrf).Post("/admin/students", a.createStudent)
 				admin.Get("/admin/students/{id}", a.getStudent)
+				admin.Get("/admin/students/{id}/attendance/daily", a.studentDailyAttendance)
 				admin.With(a.csrf).Put("/admin/students/{id}", a.updateStudent)
 				admin.With(a.csrf).Patch("/admin/students/{id}/deactivate", a.deactivateStudent)
 				admin.With(a.csrf).Post("/admin/students/{id}/reset-password", a.resetPassword)
@@ -884,6 +885,69 @@ func (a *app) getStudent(w http.ResponseWriter, r *http.Request) {
 	}
 	result = map[string]any{"id": id.String(), "username": username, "full_name": name, "group_name": group, "is_active": active}
 	writeJSON(w, 200, result)
+}
+func (a *app) studentDailyAttendance(w http.ResponseWriter, r *http.Request) {
+	id, ok := validID(w, r)
+	if !ok {
+		return
+	}
+	date := r.URL.Query().Get("date")
+	if !validDateFilter(w, date) {
+		return
+	}
+	limit, offset := pagination(r)
+	rows, err := a.db.Query(r.Context(), `WITH student_sessions AS (
+		SELECT id,check_in_at,LEAST(COALESCE(check_out_at,now()),now()) AS attended_until
+		FROM attendance_sessions WHERE user_id=$1
+	), bounds AS (
+		SELECT
+			CASE WHEN $2='' THEN COALESCE(MIN((check_in_at AT TIME ZONE 'Asia/Almaty')::date),(now() AT TIME ZONE 'Asia/Almaty')::date) ELSE $2::date END AS first_day,
+			CASE WHEN $2='' THEN (now() AT TIME ZONE 'Asia/Almaty')::date ELSE $2::date END AS last_day
+		FROM student_sessions
+	), days AS (
+		SELECT generate_series(first_day::timestamp,last_day::timestamp,interval '1 day')::date AS day
+		FROM bounds WHERE first_day<=last_day
+	), daily AS (
+		SELECT d.day,
+			SUM(EXTRACT(EPOCH FROM (
+				LEAST(s.attended_until,((d.day+1)::timestamp AT TIME ZONE 'Asia/Almaty'))-
+				GREATEST(s.check_in_at,(d.day::timestamp AT TIME ZONE 'Asia/Almaty'))
+			)))::bigint AS duration_seconds,
+			COUNT(s.id)::bigint AS session_count
+		FROM days d
+		JOIN student_sessions s
+			ON s.check_in_at<((d.day+1)::timestamp AT TIME ZONE 'Asia/Almaty')
+			AND s.attended_until>(d.day::timestamp AT TIME ZONE 'Asia/Almaty')
+			AND s.attended_until>s.check_in_at
+		GROUP BY d.day
+	)
+	SELECT TO_CHAR(day,'YYYY-MM-DD'),duration_seconds,session_count,COUNT(*) OVER()
+	FROM daily ORDER BY day DESC LIMIT $3 OFFSET $4`, id, date, limit, offset)
+	if err != nil {
+		writeError(w, 500, "could not load daily attendance")
+		return
+	}
+	defer rows.Close()
+	type dailyAttendance struct {
+		Date            string `json:"date"`
+		DurationSeconds int64  `json:"duration_seconds"`
+		SessionCount    int64  `json:"session_count"`
+	}
+	items := []dailyAttendance{}
+	var total int64
+	for rows.Next() {
+		var item dailyAttendance
+		if err = rows.Scan(&item.Date, &item.DurationSeconds, &item.SessionCount, &total); err != nil {
+			writeError(w, 500, "could not load daily attendance")
+			return
+		}
+		items = append(items, item)
+	}
+	if err = rows.Err(); err != nil {
+		writeError(w, 500, "could not load daily attendance")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "limit": limit, "offset": offset, "total": total})
 }
 func (a *app) updateStudent(w http.ResponseWriter, r *http.Request) {
 	id, ok := validID(w, r)

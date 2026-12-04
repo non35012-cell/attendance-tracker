@@ -196,6 +196,73 @@ func TestAttendanceAPIWithPostgres(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("admin login: got %d", response.StatusCode)
 	}
+	profileDate := time.Now().In(almaty()).Format("2006-01-02")
+	dailyReq, _ := http.NewRequest(http.MethodGet, server.URL+"/api/v1/admin/students/"+userID+"/attendance/daily?date="+profileDate, nil)
+	dailyResponse, err := adminClient.Do(dailyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dailyBody, err := io.ReadAll(dailyResponse.Body)
+	dailyResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dailyResponse.StatusCode != http.StatusOK {
+		t.Fatalf("student daily attendance: got %d: %s", dailyResponse.StatusCode, dailyBody)
+	}
+	var dailyResult struct {
+		Items []struct {
+			Date            string `json:"date"`
+			DurationSeconds int64  `json:"duration_seconds"`
+			SessionCount    int64  `json:"session_count"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(dailyBody, &dailyResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(dailyResult.Items) != 1 || dailyResult.Items[0].Date != profileDate || dailyResult.Items[0].SessionCount != 1 {
+		t.Fatalf("unexpected daily attendance result: %s", dailyBody)
+	}
+	overnightCheckIn := time.Date(2026, 1, 1, 18, 0, 0, 0, time.UTC)
+	if _, err := db.Exec(ctx, `INSERT INTO attendance_sessions(id,user_id,check_in_at,check_out_at) VALUES($1,$2,$3,$4)`, uuid.NewString(), userID, overnightCheckIn, overnightCheckIn.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []struct {
+		date            string
+		durationSeconds int64
+	}{
+		{date: "2026-01-01", durationSeconds: 3600},
+		{date: "2026-01-02", durationSeconds: 3600},
+	} {
+		dailyReq, _ = http.NewRequest(http.MethodGet, server.URL+"/api/v1/admin/students/"+userID+"/attendance/daily?date="+expected.date, nil)
+		dailyResponse, err = adminClient.Do(dailyReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dailyBody, err = io.ReadAll(dailyResponse.Body)
+		dailyResponse.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dailyResponse.StatusCode != http.StatusOK {
+			t.Fatalf("student daily attendance for %s: got %d: %s", expected.date, dailyResponse.StatusCode, dailyBody)
+		}
+		if err := json.Unmarshal(dailyBody, &dailyResult); err != nil {
+			t.Fatal(err)
+		}
+		if len(dailyResult.Items) != 1 || dailyResult.Items[0].Date != expected.date || dailyResult.Items[0].DurationSeconds != expected.durationSeconds {
+			t.Fatalf("unexpected daily attendance for %s: %s", expected.date, dailyBody)
+		}
+	}
+	invalidDailyReq, _ := http.NewRequest(http.MethodGet, server.URL+"/api/v1/admin/students/"+userID+"/attendance/daily?date=not-a-date", nil)
+	invalidDailyResponse, err := adminClient.Do(invalidDailyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidDailyResponse.Body.Close()
+	if invalidDailyResponse.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid daily attendance date: got %d; want 400", invalidDailyResponse.StatusCode)
+	}
 	req, _ = http.NewRequest(http.MethodGet, server.URL+"/api/v1/admin/dashboard", nil)
 	response, err = adminClient.Do(req)
 	if err != nil {

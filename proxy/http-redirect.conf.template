@@ -1,6 +1,10 @@
 server {
     listen 80 default_server;
     server_name __SITE_DOMAIN__;
+    client_max_body_size 1m;
+    client_body_timeout 10s;
+    client_header_timeout 10s;
+    send_timeout 30s;
 
     include /etc/nginx/includes/client-ip.conf;
     include /etc/nginx/includes/access-control.conf;

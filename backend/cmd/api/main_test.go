@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -130,6 +131,68 @@ func TestNetworkMiddlewareBlocksUnapprovedClients(t *testing.T) {
 	handler.ServeHTTP(response, req)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("allowed client got status %d; want 204", response.Code)
+	}
+}
+
+func TestLoginAttemptsPruneExpiredKeysAndEnforceMapLimit(t *testing.T) {
+	now := time.Now()
+	a := &app{
+		loginAttempts: map[string][]time.Time{
+			"expired": {now.Add(-loginAttemptWindow - time.Second)},
+		},
+		loginLastSweep: now.Add(-loginAttemptSweep),
+	}
+	if !a.allowLogin("active") {
+		t.Fatal("expected a fresh key to be allowed after expired keys are pruned")
+	}
+	if _, exists := a.loginAttempts["expired"]; exists {
+		t.Fatal("expired login key was retained")
+	}
+
+	a.loginAttempts = make(map[string][]time.Time, maxLoginAttemptKeys)
+	for i := 0; i < maxLoginAttemptKeys; i++ {
+		a.loginAttempts[fmt.Sprintf("key-%d", i)] = []time.Time{now}
+	}
+	a.loginLastSweep = time.Now()
+	if a.allowLogin("overflow") {
+		t.Fatal("expected a new login key to be rejected at the map limit")
+	}
+	if len(a.loginAttempts) != maxLoginAttemptKeys {
+		t.Fatalf("login key map size = %d; want %d", len(a.loginAttempts), maxLoginAttemptKeys)
+	}
+}
+
+func TestLoginAttemptsAllowOneHundredPerWindow(t *testing.T) {
+	a := &app{}
+	for i := 0; i < maxLoginAttemptsPerWindow; i++ {
+		if !a.allowLogin("client") {
+			t.Fatalf("attempt %d was rejected before the limit", i+1)
+		}
+	}
+	if a.allowLogin("client") {
+		t.Fatal("attempt beyond the per-window limit was allowed")
+	}
+}
+
+func TestPaginationRejectsExcessiveOffsets(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/?limit=25&offset=10001", nil)
+	response := httptest.NewRecorder()
+	if _, _, ok := pagination(response, req); ok {
+		t.Fatal("expected an excessive pagination offset to be rejected")
+	}
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("got status %d; want 400", response.Code)
+	}
+}
+
+func TestAPIRequestTimeoutAddsDeadline(t *testing.T) {
+	var hasDeadline bool
+	handler := requestTimeout(time.Second)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, hasDeadline = r.Context().Deadline()
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	if !hasDeadline {
+		t.Fatal("request timeout middleware did not add a context deadline")
 	}
 }
 

@@ -33,6 +33,17 @@ import (
 	"golang.org/x/crypto/argon2"
 )
 
+const (
+	loginAttemptWindow        = 15 * time.Minute
+	loginAttemptSweep         = time.Minute
+	maxLoginAttemptsPerWindow = 1000
+	maxLoginAttemptKeys       = 10_000
+	maxPaginationOffset       = 10_000
+	maxCSVExportRows          = 5_000
+	maxCorrectionReasonBytes  = 1_000
+	apiRequestTimeout         = 20 * time.Second
+)
+
 type config struct {
 	env, databaseURL, jwtSecret, cookieDomain string
 	allowedIPs, trustedProxies                []netipPrefix
@@ -58,11 +69,12 @@ type identity struct {
 }
 
 type app struct {
-	cfg           config
-	db            *pgxpool.Pool
-	logger        *slog.Logger
-	loginMu       sync.Mutex
-	loginAttempts map[string][]time.Time
+	cfg            config
+	db             *pgxpool.Pool
+	logger         *slog.Logger
+	loginMu        sync.Mutex
+	loginAttempts  map[string][]time.Time
+	loginLastSweep time.Time
 }
 
 func main() {
@@ -74,7 +86,15 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	pool, err := pgxpool.New(ctx, cfg.databaseURL)
+	poolConfig, err := pgxpool.ParseConfig(cfg.databaseURL)
+	if err != nil {
+		logger.Error("configure database pool", "error", err)
+		os.Exit(1)
+	}
+	poolConfig.MaxConns = 10
+	poolConfig.MaxConnLifetime = 30 * time.Minute
+	poolConfig.MaxConnIdleTime = 5 * time.Minute
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		logger.Error("connect to database", "error", err)
 		os.Exit(1)
@@ -93,7 +113,15 @@ func main() {
 		os.Exit(1)
 	}
 	a := &app{cfg: cfg, db: pool, logger: logger, loginAttempts: make(map[string][]time.Time)}
-	server := &http.Server{Addr: ":" + cfg.port, Handler: a.routes(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{
+		Addr:              ":" + cfg.port,
+		Handler:           a.routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
 	go func() {
 		logger.Info("API listening", "port", cfg.port, "environment", cfg.env)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -247,6 +275,7 @@ func (a *app) routes() http.Handler {
 	})
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(a.networkOnly)
+		api.Use(requestTimeout(apiRequestTimeout))
 		api.Get("/auth/csrf", a.csrfToken)
 		api.Post("/auth/login", a.login)
 		api.With(a.csrf).Post("/auth/register", a.register)
@@ -282,6 +311,16 @@ func (a *app) routes() http.Handler {
 		})
 	})
 	return r
+}
+
+func requestTimeout(timeout time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 }
 
 func (a *app) accessLog(next http.Handler) http.Handler {
@@ -513,14 +552,37 @@ func (a *app) allowLogin(key string) bool {
 	a.loginMu.Lock()
 	defer a.loginMu.Unlock()
 	now := time.Now()
-	recent := a.loginAttempts[key][:0]
-	for _, t := range a.loginAttempts[key] {
-		if now.Sub(t) < 15*time.Minute {
-			recent = append(recent, t)
+	if a.loginAttempts == nil {
+		a.loginAttempts = make(map[string][]time.Time)
+	}
+	if now.Sub(a.loginLastSweep) >= loginAttemptSweep {
+		for currentKey, attempts := range a.loginAttempts {
+			recent := attempts[:0]
+			for _, attempt := range attempts {
+				if now.Sub(attempt) < loginAttemptWindow {
+					recent = append(recent, attempt)
+				}
+			}
+			if len(recent) == 0 {
+				delete(a.loginAttempts, currentKey)
+			} else {
+				a.loginAttempts[currentKey] = recent
+			}
+		}
+		a.loginLastSweep = now
+	}
+	attempts, exists := a.loginAttempts[key]
+	recent := attempts[:0]
+	for _, attempt := range attempts {
+		if now.Sub(attempt) < loginAttemptWindow {
+			recent = append(recent, attempt)
 		}
 	}
-	a.loginAttempts[key] = recent
-	if len(recent) >= 10 {
+	if len(recent) >= maxLoginAttemptsPerWindow {
+		a.loginAttempts[key] = recent
+		return false
+	}
+	if !exists && len(a.loginAttempts) >= maxLoginAttemptKeys {
 		return false
 	}
 	a.loginAttempts[key] = append(recent, now)
@@ -632,7 +694,10 @@ func (a *app) studentDashboard(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) studentAttendance(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	limit, offset := pagination(r)
+	limit, offset, ok := pagination(w, r)
+	if !ok {
+		return
+	}
 	rows, err := a.db.Query(r.Context(), `SELECT id::text,check_in_at,check_out_at FROM attendance_sessions WHERE user_id=$1 ORDER BY check_in_at DESC LIMIT $2 OFFSET $3`, u.ID, limit, offset)
 	if err != nil {
 		writeError(w, 500, "could not load attendance")
@@ -813,7 +878,10 @@ type studentInput struct {
 }
 
 func (a *app) listStudents(w http.ResponseWriter, r *http.Request) {
-	limit, offset := pagination(r)
+	limit, offset, ok := pagination(w, r)
+	if !ok {
+		return
+	}
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	group := strings.TrimSpace(r.URL.Query().Get("group"))
 	rows, err := a.db.Query(r.Context(), `SELECT id::text,username,full_name,group_name,is_active,created_at FROM users WHERE role='student' AND ($1='' OR username ILIKE '%'||$1||'%' OR full_name ILIKE '%'||$1||'%') AND ($2='' OR group_name=$2) ORDER BY full_name LIMIT $3 OFFSET $4`, search, group, limit, offset)
@@ -895,7 +963,10 @@ func (a *app) studentDailyAttendance(w http.ResponseWriter, r *http.Request) {
 	if !validDateFilter(w, date) {
 		return
 	}
-	limit, offset := pagination(r)
+	limit, offset, ok := pagination(w, r)
+	if !ok {
+		return
+	}
 	rows, err := a.db.Query(r.Context(), `WITH student_sessions AS (
 		SELECT id,check_in_at,LEAST(COALESCE(check_out_at,now()),now()) AS attended_until
 		FROM attendance_sessions WHERE user_id=$1
@@ -1022,7 +1093,10 @@ func (a *app) resetPassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) listAttendance(w http.ResponseWriter, r *http.Request) {
-	limit, offset := pagination(r)
+	limit, offset, ok := pagination(w, r)
+	if !ok {
+		return
+	}
 	date := r.URL.Query().Get("date")
 	if !validDateFilter(w, date) {
 		return
@@ -1075,6 +1149,10 @@ func (a *app) correctAttendance(w http.ResponseWriter, r *http.Request) {
 	in.Reason = strings.TrimSpace(in.Reason)
 	if in.Reason == "" {
 		writeError(w, 400, "a correction reason is required")
+		return
+	}
+	if len(in.Reason) > maxCorrectionReasonBytes {
+		writeError(w, http.StatusBadRequest, "correction reason must be 1000 bytes or fewer")
 		return
 	}
 	tx, err := a.db.Begin(r.Context())
@@ -1137,7 +1215,10 @@ func (a *app) exportAttendance(w http.ResponseWriter, r *http.Request) {
 	}
 	group := r.URL.Query().Get("group")
 	student := r.URL.Query().Get("student_id")
-	rows, err := a.db.Query(r.Context(), `SELECT s.id::text,u.id::text,u.full_name,u.username,u.group_name,s.check_in_at,s.check_out_at,s.created_at,s.updated_at FROM attendance_sessions s JOIN users u ON u.id=s.user_id WHERE ($1='' OR (s.check_in_at AT TIME ZONE 'Asia/Almaty')::date=$1::date) AND ($2='' OR u.group_name=$2) AND ($3='' OR u.id::text=$3) ORDER BY s.check_in_at DESC`, date, group, student)
+	if !a.checkExportSize(w, r, `SELECT COUNT(*) FROM attendance_sessions s JOIN users u ON u.id=s.user_id WHERE ($1='' OR (s.check_in_at AT TIME ZONE 'Asia/Almaty')::date=$1::date) AND ($2='' OR u.group_name=$2) AND ($3='' OR u.id::text=$3)`, date, group, student) {
+		return
+	}
+	rows, err := a.db.Query(r.Context(), `SELECT s.id::text,u.id::text,u.full_name,u.username,u.group_name,s.check_in_at,s.check_out_at,s.created_at,s.updated_at FROM attendance_sessions s JOIN users u ON u.id=s.user_id WHERE ($1='' OR (s.check_in_at AT TIME ZONE 'Asia/Almaty')::date=$1::date) AND ($2='' OR u.group_name=$2) AND ($3='' OR u.id::text=$3) ORDER BY s.check_in_at DESC LIMIT $4`, date, group, student, maxCSVExportRows)
 	if err != nil {
 		writeError(w, 500, "could not export attendance")
 		return
@@ -1183,7 +1264,10 @@ func (a *app) exportAttendance(w http.ResponseWriter, r *http.Request) {
 func (a *app) exportStudents(w http.ResponseWriter, r *http.Request) {
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	group := strings.TrimSpace(r.URL.Query().Get("group"))
-	rows, err := a.db.Query(r.Context(), `SELECT id::text,username,full_name,group_name,is_active,created_at,updated_at FROM users WHERE role='student' AND ($1='' OR username ILIKE '%'||$1||'%' OR full_name ILIKE '%'||$1||'%') AND ($2='' OR group_name=$2) ORDER BY full_name,username`, search, group)
+	if !a.checkExportSize(w, r, `SELECT COUNT(*) FROM users WHERE role='student' AND ($1='' OR username ILIKE '%'||$1||'%' OR full_name ILIKE '%'||$1||'%') AND ($2='' OR group_name=$2)`, search, group) {
+		return
+	}
+	rows, err := a.db.Query(r.Context(), `SELECT id::text,username,full_name,group_name,is_active,created_at,updated_at FROM users WHERE role='student' AND ($1='' OR username ILIKE '%'||$1||'%' OR full_name ILIKE '%'||$1||'%') AND ($2='' OR group_name=$2) ORDER BY full_name,username LIMIT $3`, search, group, maxCSVExportRows)
 	if err != nil {
 		writeError(w, 500, "could not export students")
 		return
@@ -1223,7 +1307,10 @@ func (a *app) exportStudents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) exportAuditLogs(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(r.Context(), `SELECT l.id::text,l.admin_user_id::text,a.username,a.full_name,l.action,COALESCE(l.target_user_id::text,''),COALESCE(t.username,''),COALESCE(t.full_name,''),l.old_values::text,l.new_values::text,l.created_at FROM audit_logs l JOIN users a ON a.id=l.admin_user_id LEFT JOIN users t ON t.id=l.target_user_id ORDER BY l.created_at DESC,l.id DESC`)
+	if !a.checkExportSize(w, r, `SELECT COUNT(*) FROM audit_logs`) {
+		return
+	}
+	rows, err := a.db.Query(r.Context(), `SELECT l.id::text,l.admin_user_id::text,a.username,a.full_name,l.action,COALESCE(l.target_user_id::text,''),COALESCE(t.username,''),COALESCE(t.full_name,''),l.old_values::text,l.new_values::text,l.created_at FROM audit_logs l JOIN users a ON a.id=l.admin_user_id LEFT JOIN users t ON t.id=l.target_user_id ORDER BY l.created_at DESC,l.id DESC LIMIT $1`, maxCSVExportRows)
 	if err != nil {
 		writeError(w, 500, "could not export audit logs")
 		return
@@ -1262,6 +1349,19 @@ func setCSVDownloadHeaders(w http.ResponseWriter, filename string) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
 }
 
+func (a *app) checkExportSize(w http.ResponseWriter, r *http.Request, query string, args ...any) bool {
+	var total int64
+	if err := a.db.QueryRow(r.Context(), query, args...).Scan(&total); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not check export size")
+		return false
+	}
+	if total > maxCSVExportRows {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("export exceeds the %d-row limit; apply filters", maxCSVExportRows))
+		return false
+	}
+	return true
+}
+
 func writeSafeCSVRow(writer *csv.Writer, values ...string) error {
 	safeValues := make([]string, len(values))
 	for i, value := range values {
@@ -1286,7 +1386,10 @@ func validateStudentProfile(username, fullName, group string) error {
 	return nil
 }
 func (a *app) listAuditLogs(w http.ResponseWriter, r *http.Request) {
-	limit, offset := pagination(r)
+	limit, offset, ok := pagination(w, r)
+	if !ok {
+		return
+	}
 	rows, err := a.db.Query(r.Context(), `SELECT id::text,admin_user_id::text,action,target_user_id::text,old_values,new_values,created_at FROM audit_logs ORDER BY created_at DESC LIMIT $1 OFFSET $2`, limit, offset)
 	if err != nil {
 		writeError(w, 500, "could not load audit logs")
@@ -1337,16 +1440,21 @@ func validID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	}
 	return id, true
 }
-func pagination(r *http.Request) (int, int) {
+func pagination(w http.ResponseWriter, r *http.Request) (int, int, bool) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	if offset < 0 {
-		offset = 0
+	offset := 0
+	if rawOffset := r.URL.Query().Get("offset"); rawOffset != "" {
+		var err error
+		offset, err = strconv.Atoi(rawOffset)
+		if err != nil || offset < 0 || offset > maxPaginationOffset {
+			writeError(w, http.StatusBadRequest, "offset must be between 0 and 10000")
+			return 0, 0, false
+		}
 	}
-	return limit, offset
+	return limit, offset, true
 }
 func validDateFilter(w http.ResponseWriter, date string) bool {
 	if date == "" {
